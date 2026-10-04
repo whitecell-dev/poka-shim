@@ -1,0 +1,487 @@
+#!/usr/bin/env python3
+"""Differential harness: run each corpus command under native grep and under
+the PATH shim, then classify the difference.
+
+Runs INSIDE a container (never calls docker). Python 3, stdlib only.
+
+Usage:
+  differential --label L --shim v0|v1 [--corpus TSV ...] [--out DIR] [--workroot DIR]
+  differential --selftest [--shim v0|v1] [--corpus TSV ...] [--out DIR] [--workroot DIR]
+  differential --verify-check --label L --shim v0|v1 [--corpus TSV ...] [--out DIR] [--workroot DIR]
+  differential --check-gate-v0 --label L [--out DIR]
+
+Classification vocabulary (evaluated in order):
+  identical : same exit code and byte-identical stdout.
+  format    : same exit code and equal after the ONLY permitted normalizations:
+              sort lines; strip one leading ./ from each path prefix.
+  error     : shim exit 2 or crash/timeout where native did not exit 2, or
+              shim stderr contains an rg regex-parse error.
+  scope     : not equal after normalization, but re-running the shim side with
+              SHIM_RG_SEMANTICS=grep makes it equal (identical or format).
+  material  : everything else, including any exit-code difference.
+"""
+import argparse
+import csv
+import hashlib
+import json
+import os
+import subprocess
+import sys
+
+TIMEOUT_S = 10
+SHIM_BASE = "/opt/shim"
+
+CORPUS_FIELDS = ["id", "class", "cwd", "command", "positive_control",
+                 "expect_class", "expect_fallback"]
+
+
+def shlex_join(argv):
+    import shlex
+    return " ".join(shlex.quote(a) for a in argv)
+
+
+class RunResult:
+    def __init__(self, exit_code, stdout, stderr, timed_out=False):
+        self.exit = exit_code
+        self.out = stdout
+        self.err = stderr
+        self.timed_out = timed_out
+
+    @property
+    def rows(self):
+        if not self.out:
+            return 0
+        return len(self.out.splitlines())
+
+    @property
+    def sha(self):
+        return hashlib.sha256(self.out).hexdigest()
+
+
+def base_env():
+    env = dict(os.environ)
+    env["LANG"] = "C.UTF-8"
+    env["LC_ALL"] = "C.UTF-8"
+    env["RIPGREP_CONFIG_PATH"] = "/dev/null"
+    env["SHIM_NATIVE_GREP"] = "/usr/bin/grep"
+    env.pop("SHIM_GREP_VERIFY", None)
+    return env
+
+
+def native_path(env_path):
+    """PATH with every shim dir removed (native side)."""
+    keep = []
+    for p in (env_path or "").split(":"):
+        if not p:
+            continue
+        if p.startswith(SHIM_BASE + "/") or p == SHIM_BASE:
+            continue
+        if p == "/usr/local/bin":
+            # /usr/local/bin/grep may itself be a shim copy in shim arms.
+            continue
+        keep.append(p)
+    for p in ("/usr/bin", "/bin"):
+        if p not in keep:
+            keep.append(p)
+    return ":".join(keep)
+
+
+def run_command(command, cwd, env):
+    """Run `command` via bash -c with stdin /dev/null and `timeout 10`."""
+    try:
+        p = subprocess.run(
+            ["timeout", str(TIMEOUT_S), "bash", "-c", command],
+            cwd=cwd, env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=TIMEOUT_S + 5,
+        )
+        return RunResult(p.returncode, p.stdout, p.stderr)
+    except subprocess.TimeoutExpired:
+        return RunResult(124, b"", b"differential: TIMEOUT", timed_out=True)
+
+
+def normalize_stdout(data):
+    """The ONLY permitted normalizations: strip one leading ./ per line,
+    then sort lines. Nothing else."""
+    lines = data.split(b"\n")
+    norm = []
+    for ln in lines:
+        if ln.startswith(b"./"):
+            ln = ln[2:]
+        norm.append(ln)
+    norm.sort()
+    return norm
+
+
+def classify(native, shim, scope=None):
+    """Return (classification, reason). scope is the optional
+    SHIM_RG_SEMANTICS=grep re-run of the shim side (RunResult or None)."""
+    if native.exit == shim.exit and native.out == shim.out:
+        return ("identical", "same exit=%d and byte-identical stdout (%d rows)"
+                % (native.exit, native.rows))
+    if native.exit == shim.exit and normalize_stdout(native.out) == normalize_stdout(shim.out):
+        return ("format", "same exit=%d; equal after sort+strip-./ normalization"
+                % native.exit)
+    # error: shim exit 2 / crash / timeout where native did not exit 2,
+    # or rg regex-parse error on stderr.
+    shim_bad_exit = (shim.exit == 2) or (shim.exit not in (0, 1)) or shim.timed_out
+    parse_err = b"parse error" in shim.err.lower()
+    if native.exit != 2 and (shim_bad_exit or parse_err):
+        why = []
+        if shim.exit == 2:
+            why.append("shim exit 2 vs native %d" % native.exit)
+        if shim.exit not in (0, 1, 2) or shim.timed_out:
+            why.append("shim crash/timeout (exit=%d)" % shim.exit)
+        if parse_err:
+            why.append("rg regex-parse error on stderr")
+        return ("error", "; ".join(why))
+    if scope is not None:
+        if scope.exit == native.exit and scope.out == native.out:
+            return ("scope", "differs by default; SHIM_RG_SEMANTICS=grep re-run is byte-identical")
+        if scope.exit == native.exit and normalize_stdout(scope.out) == normalize_stdout(native.out):
+            return ("scope", "differs by default; SHIM_RG_SEMANTICS=grep re-run matches after normalization")
+    if native.exit != shim.exit:
+        return ("material", "exit differs native=%d shim=%d (rows %d vs %d)"
+                % (native.exit, shim.exit, native.rows, shim.rows))
+    return ("material", "same exit=%d but stdout differs beyond normalization (rows %d vs %d)"
+            % (native.exit, native.rows, shim.rows))
+
+
+def load_corpus(paths):
+    rows = []
+    seen = set()
+    for path in paths:
+        with open(path, "r", encoding="utf-8") as f:
+            reader = csv.DictReader(f, delimiter="\t")
+            fields = reader.fieldnames or []
+            missing = [c for c in CORPUS_FIELDS if c not in fields]
+            if missing:
+                raise SystemExit("corpus %s missing columns: %s" % (path, missing))
+            for r in reader:
+                if not r.get("id"):
+                    continue
+                if r["id"] in seen:
+                    raise SystemExit("duplicate corpus id: %s" % r["id"])
+                seen.add(r["id"])
+                r["_source"] = path
+                rows.append(r)
+    return rows
+
+
+def run_case(row, workroot, shim_ver, out_dir, label, verify=False, trace_path=None):
+    cwd = os.path.join(workroot, row["cwd"])
+    cmd = row["command"]
+    env = base_env()
+    if verify:
+        env["SHIM_GREP_VERIFY"] = "1"
+        if trace_path:
+            env["SHIM_TRACE"] = trace_path
+    # native side
+    nenv = dict(env)
+    nenv["PATH"] = native_path(env.get("PATH", ""))
+    native = run_command(cmd, cwd, nenv)
+    # shim side
+    senv = dict(env)
+    senv["PATH"] = SHIM_BASE + "/" + shim_ver + ":" + env.get("PATH", "")
+    shim = run_command(cmd, cwd, senv)
+    # scope re-run (only when needed and not in verify mode)
+    scope = None
+    cls, reason = classify(native, shim, None)
+    if cls == "material" and not verify:
+        genv = dict(senv)
+        genv["SHIM_RG_SEMANTICS"] = "grep"
+        scope = run_command(cmd, cwd, genv)
+        cls, reason = classify(native, shim, scope)
+    return native, shim, scope, cls, reason
+
+
+def default_corpus(workroot):
+    return [os.path.join(workroot, "corpus", "commands.tsv")]
+
+
+def cmd_run(args):
+    corpus_paths = args.corpus or default_corpus(args.workroot)
+    rows = load_corpus(corpus_paths)
+    case_dir = os.path.join(args.out, "cases", args.label)
+    os.makedirs(case_dir, exist_ok=True)
+    cases = []
+    for row in rows:
+        native, shim, scope, cls, reason = run_case(
+            row, args.workroot, args.shim, args.out, args.label)
+        entry = {
+            "id": row["id"], "class": row["class"], "cwd": row["cwd"],
+            "command": row["command"],
+            "positive_control": row.get("positive_control", ""),
+            "expect_class": row.get("expect_class", ""),
+            "expect_fallback": row.get("expect_fallback", ""),
+            "native_exit": native.exit, "shim_exit": shim.exit,
+            "native_rows": native.rows, "shim_rows": shim.rows,
+            "native_sha256": native.sha, "shim_sha256": shim.sha,
+            "classification": cls, "reason": reason,
+        }
+        if scope is not None:
+            entry["scope_exit"] = scope.exit
+            entry["scope_rows"] = scope.rows
+            entry["scope_sha256"] = scope.sha
+        if cls != "identical":
+            cdir = os.path.join(case_dir, row["id"])
+            os.makedirs(cdir, exist_ok=True)
+            with open(os.path.join(cdir, "native.out"), "wb") as f:
+                f.write(native.out)
+            with open(os.path.join(cdir, "native.err"), "wb") as f:
+                f.write(native.err)
+            with open(os.path.join(cdir, "shim.out"), "wb") as f:
+                f.write(shim.out)
+            with open(os.path.join(cdir, "shim.err"), "wb") as f:
+                f.write(shim.err)
+            if scope is not None:
+                with open(os.path.join(cdir, "scope.out"), "wb") as f:
+                    f.write(scope.out)
+                with open(os.path.join(cdir, "scope.err"), "wb") as f:
+                    f.write(scope.err)
+            entry["case_dir"] = os.path.join("cases", args.label, row["id"])
+        cases.append(entry)
+        print("%-8s %-14s n=%d/%d rows s=%d/%d %-10s %s" % (
+            row["id"], row["class"], native.exit, shim.exit,
+            native.rows, shim.rows, cls, reason))
+        sys.stdout.flush()
+    result = {
+        "label": args.label, "shim": args.shim,
+        "corpus": corpus_paths,
+        "cases": cases,
+    }
+    os.makedirs(args.out, exist_ok=True)
+    with open(os.path.join(args.out, "diff-%s.json" % args.label), "w") as f:
+        json.dump(result, f, indent=2)
+    # summary
+    from collections import Counter
+    counts = Counter(c["classification"] for c in cases)
+    print("SUMMARY label=%s shim=%s total=%d %s" % (
+        args.label, args.shim, len(cases),
+        " ".join("%s=%d" % (k, counts.get(k, 0))
+                 for k in ("identical", "format", "scope", "material", "error"))))
+    pcs = [c for c in cases if c["positive_control"] == "1"]
+    pc_bad = [c["id"] for c in pcs
+              if c["classification"] not in ("material", "error")]
+    print("POSITIVE_CONTROLS total=%d nonmaterial=%s" % (len(pcs), pc_bad))
+    return 0
+
+
+# ---------------- selftest ----------------
+
+def _fake(exit_code, out, err=b"", timed_out=False):
+    return RunResult(exit_code, out, err, timed_out)
+
+
+def unit_tests():
+    failures = []
+    # normalizer: sort + strip exactly one ./
+    if normalize_stdout(b"b\n./a\n") != normalize_stdout(b"./a\nb\n"):
+        failures.append("normalizer: sort/strip-./ mismatch")
+    if normalize_stdout(b"././a\n") != [b"", b"./a"]:
+        failures.append("normalizer: must strip exactly one ./")
+    if normalize_stdout(b"x\n") == normalize_stdout(b"y\n"):
+        failures.append("normalizer: distinct lines compare equal")
+    if normalize_stdout(b"a\r\n") != [b"", b"a\r"]:
+        failures.append("normalizer: CR must be preserved (no extra normalization)")
+    # classifier on synthetic data
+    c, _ = classify(_fake(0, b"a\n"), _fake(0, b"a\n"))
+    if c != "identical":
+        failures.append("classifier: identical != identical")
+    c, _ = classify(_fake(0, b"./b\n./a\n"), _fake(0, b"a\nb\n"))
+    if c != "format":
+        failures.append("classifier: order-only diff != format (got %s)" % c)
+    c, _ = classify(_fake(0, b"a\n"), _fake(2, b"", b"rg: regex parse error"))
+    if c != "error":
+        failures.append("classifier: shim exit 2 != error (got %s)" % c)
+    c, _ = classify(_fake(0, b"a\n"), _fake(124, b"", b"differential: TIMEOUT"))
+    if c != "error":
+        failures.append("classifier: shim timeout != error (got %s)" % c)
+    c, _ = classify(_fake(2, b""), _fake(2, b""))
+    if c != "identical":
+        failures.append("classifier: both exit 2 empty != identical (got %s)" % c)
+    c, _ = classify(_fake(0, b"a\n"), _fake(1, b""))
+    if c != "material":
+        failures.append("classifier: exit 0 vs 1 != material (got %s)" % c)
+    c, _ = classify(_fake(0, b"a\n"), _fake(0, b"b\n"),
+                     _fake(0, b"a\n"))
+    if c != "scope":
+        failures.append("classifier: grep-semantics repair != scope (got %s)" % c)
+    c, _ = classify(_fake(0, b"a\n"), _fake(0, b"b\n"),
+                     _fake(0, b"b\n"))
+    if c != "material":
+        failures.append("classifier: unrepaired diff != material (got %s)" % c)
+    # error takes precedence over scope
+    c, _ = classify(_fake(0, b"a\n"), _fake(2, b"", b"regex parse error"),
+                     _fake(0, b"a\n"))
+    if c != "error":
+        failures.append("classifier: error must precede scope (got %s)" % c)
+    return failures
+
+
+def cmd_selftest(args):
+    failures = list(unit_tests())
+    corpus_paths = args.corpus or default_corpus(args.workroot)
+    rows = load_corpus(corpus_paths)
+    controls = [r for r in rows if (r.get("expect_class") or "").strip()]
+    if not controls:
+        failures.append("selftest: no expect_class controls found in corpus")
+    for row in controls:
+        native, shim, scope, cls, reason = run_case(
+            row, args.workroot, args.shim, args.out, "selftest")
+        if cls != row["expect_class"]:
+            failures.append(
+                "control %s: expected %s, got %s (%s) [n=%d/%d rows s=%d/%d rows]" % (
+                    row["id"], row["expect_class"], cls, reason,
+                    native.exit, native.rows, shim.exit, shim.rows))
+        else:
+            print("control %s: %s OK" % (row["id"], cls))
+    if failures:
+        print("SELFTEST_FAIL %d failures:" % len(failures))
+        for f in failures:
+            print("  - %s" % f)
+        return 1
+    print("SELFTEST_PASS units+controls OK (controls=%d)" % len(controls))
+    return 0
+
+
+def cmd_verify_check(args):
+    """Re-run every case with SHIM_GREP_VERIFY=1 and cross-check the
+    mechanism against the default pass. Verify compares raw stdout bytes
+    (plus exit), so it fires on every byte-divergence: material, error,
+    AND format/scope (order/selection differences are real byte
+    differences; verify replays native for all of them). The assertions:
+      1. every default material/error case is flagged (no missed bugs);
+      2. no default identical case is flagged (no false alarms);
+      3. every flagged case replays native bytes (replay correctness).
+    Format/scope flagging is reported, not failed."""
+    corpus_paths = args.corpus or default_corpus(args.workroot)
+    rows = load_corpus(corpus_paths)
+    path = os.path.join(args.out, "diff-%s.json" % args.label)
+    with open(path) as f:
+        default = json.load(f)
+    default_cls = {c["id"]: c["classification"] for c in default["cases"]}
+    must_flag = {c["id"] for c in default["cases"]
+                 if c["classification"] in ("material", "error")}
+    identical_ids = [c["id"] for c in default["cases"]
+                     if c["classification"] == "identical"]
+    rows_by_id = {r["id"]: r for r in rows}
+    # rg multi-file output order races across processes: an "identical"
+    # case may byte-differ on re-run (order only). Measure stability:
+    # re-run the shim side 3x; only byte-stable cases must not flag.
+    must_not_flag = set()
+    order_sensitive = set()
+    for cid in identical_ids:
+        row = rows_by_id[cid]
+        cwd = os.path.join(args.workroot, row["cwd"])
+        senv = dict(base_env())
+        senv["PATH"] = SHIM_BASE + "/" + args.shim + ":" + senv.get("PATH", "")
+        nenv = dict(base_env())
+        nenv["PATH"] = native_path(senv.get("PATH", ""))
+        native = run_command(row["command"], cwd, nenv)
+        stable = True
+        for _ in range(3):
+            shim = run_command(row["command"], cwd, senv)
+            if shim.exit != native.exit or shim.out != native.out:
+                stable = False
+                break
+        if stable:
+            must_not_flag.add(cid)
+        else:
+            order_sensitive.add(cid)
+    print("STABILITY identical=%d stable=%d order_sensitive=%s" % (
+        len(identical_ids), len(must_not_flag), sorted(order_sensitive)))
+    trace_dir = os.path.join(args.out, "verify-traces", args.label)
+    os.makedirs(trace_dir, exist_ok=True)
+    flagged = set()
+    for row in rows:
+        tpath = os.path.join(trace_dir, row["id"] + ".tsv")
+        try:
+            os.remove(tpath)
+        except OSError:
+            pass
+        native, shim, _scope, cls, reason = run_case(
+            row, args.workroot, args.shim, args.out, args.label,
+            verify=True, trace_path=tpath)
+        div = False
+        try:
+            with open(tpath, "rb") as f:
+                content = f.read()
+            div = b"verify_divergence" in content
+        except OSError:
+            div = False
+        if div:
+            flagged.add(row["id"])
+            if shim.out != native.out or shim.exit != native.exit:
+                print("VERIFY_REPLAY_FAIL %s: verify-on output != native" % row["id"])
+                return 1
+    missed = must_flag - flagged
+    if missed:
+        print("VERIFY_MISS not flagged: %s" % sorted(missed))
+        return 1
+    falsepos = must_not_flag & flagged
+    if falsepos:
+        print("VERIFY_FALSE_POSITIVE on identical: %s" % sorted(falsepos))
+        return 1
+    extra = sorted(flagged - must_flag - order_sensitive)
+    extra_order = sorted((flagged - must_flag) & order_sensitive)
+    print("VERIFY_CHECK_PASS must_flag=%d all flagged; stable_identical=%d none flagged; "
+          "format/scope flagged (replay ok)=%s; order_sensitive flagged=%s" % (
+              len(must_flag), len(must_not_flag), extra, extra_order))
+    return 0
+
+
+def cmd_check_gate_v0(args):
+    path = os.path.join(args.out, "diff-%s.json" % args.label)
+    with open(path) as f:
+        data = json.load(f)
+    cases = data["cases"]
+    pcs = [c for c in cases if c.get("positive_control") == "1"]
+    print("positive controls: %d" % len(pcs))
+    if len(pcs) != 23:
+        print("GATE_FAIL: expected exactly 23 positive controls, found %d" % len(pcs))
+        return 1
+    bad = [c["id"] for c in pcs if c["classification"] not in ("material", "error")]
+    if bad:
+        print("GATE_FAIL: positive controls not material/error: %s" % bad)
+        return 1
+    print("GATE_PASS: all 23 positive controls are material/error")
+    ctrls = [c for c in cases if (c.get("expect_class") or "").strip()]
+    badc = [c["id"] for c in ctrls if c["classification"] != c["expect_class"]]
+    if badc:
+        print("GATE_FAIL: controls misclassified: %s" % badc)
+        return 1
+    print("GATE_PASS: all %d expect_class controls match" % len(ctrls))
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--label", default="v0")
+    ap.add_argument("--shim", default="v0")
+    ap.add_argument("--corpus", action="append", default=[])
+    ap.add_argument("--out", default="/out")
+    ap.add_argument("--workroot", default="/work")
+    ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--verify-check", action="store_true")
+    ap.add_argument("--check-gate-v0", action="store_true")
+    args = ap.parse_args(argv)
+    # resolve relative corpus paths against workroot
+    resolved = []
+    for c in args.corpus:
+        if not os.path.isabs(c):
+            c = os.path.join(args.workroot, c)
+        resolved.append(c)
+    args.corpus = resolved
+    if args.selftest:
+        return cmd_selftest(args)
+    if args.verify_check:
+        return cmd_verify_check(args)
+    if args.check_gate_v0:
+        return cmd_check_gate_v0(args)
+    return cmd_run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

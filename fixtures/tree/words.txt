@@ -1,0 +1,6 @@
+foo
+bar
+foobar
+foo bar
+baz qux
+foo|bar

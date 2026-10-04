@@ -1,0 +1,109 @@
+id	class	cwd	command	positive_control	expect_class	expect_fallback
+001	plain	tree	grep -rn "hello" .	0		any
+002	plain	tree	grep -Rn "hello" .	0		no
+003	cluster	tree	grep -rnw "foo" .	0		no
+004	iflag	tree	grep -rni "HELLO" .	0		no
+005	wflag	tree	grep -rnw "foo" words.txt	0		no
+006	lflag	tree	grep -rln "hello" .	0		no
+007	cflag	tree	grep -rc "hello" hello.txt	0		no
+008	vflag	tree	grep -rnv "hello" hello.txt	0		no
+009	Fflag	tree	grep -rnF "a+b" .	0		no
+010	Hflag	tree	grep -rnH "hello" hello.txt	0		no
+011	oflag	tree	grep -rhno "foo" words.txt	0		no
+012	q-yes	tree	grep -rq "hello" .	0		no
+013	q-no	tree	grep -rq "zzz_no_match_xyz" .	0		no
+014	A-det	tree	grep -rn -A 1 "beta" context.txt	0		no
+015	A-att	tree	grep -rn -A1 "beta" context.txt	0		no
+016	B-det	tree	grep -rn -B 1 "gamma" context.txt	0		no
+017	B-att	tree	grep -rn -B1 "gamma" context.txt	0		no
+018	C-det	tree	grep -rn -C 1 "beta" context.txt	0		no
+019	C-att	tree	grep -rn -C1 "beta" context.txt	0		no
+020	xflag	tree	grep -rnx "foo" words.txt	0		no
+021	hflag	tree	grep -rnh "hello" hello.txt count1.txt	0		no
+022	Eflag	tree	grep -rnE "foo|bar" words.txt	0		no
+023	Egroup	tree	grep -rnE "(foo|bar)" words.txt	0		no
+024	Eplus	tree	grep -rnE "a+b" plus.txt	0		no
+025	Einterval	tree	grep -rnE "a{2}" interval.txt	0		no
+026	Eescparen	tree	grep -rnE "foo\(1\)" groups.txt	0		no
+027	Plookahead	tree	grep -rnP "foo(?=bar)" words.txt	0		no
+028	Pclass	tree	grep -rnP "\d+" digits.txt	0		no
+029	bre-group	tree	grep -rn "\(bar\)" groups.txt	0		no
+030	bre-group-lit	tree	grep -rn "foo\(1\)" groups.txt	0		no
+031	bre-plus	tree	grep -rn "a\+b" plus.txt	0		no
+032	bre-qmark	tree	grep -rn "colou\?r" qmark.txt	0		no
+033	bre-interval	tree	grep -rn "a\{2\}" interval.txt	0		no
+034	bre-interval2	tree	grep -rn "a\{2,3\}" interval.txt	0		no
+035	bre-anchor-start	tree	grep -rn "^plain" caret.txt	0		no
+036	bre-anchor-end	tree	grep -rn 'plain$' caret.txt	0		no
+037	bre-caret-lit	tree	grep -rn 'a^b' caret.txt	0		no
+038	bre-dollar-lit	tree	grep -rn 'a$b' caret.txt	0		no
+039	bre-anchor-mix	tree	grep -rn '^a^b' caret.txt	0		no
+040	bre-bracket-pipe	tree	grep -rn "[|]" brackets.txt	0		no
+041	bre-bracket-rbracket	tree	grep -rn "[\]]" brackets.txt	0		yes
+042	bre-bracket-close	tree	grep -rn "[]a]" brackets.txt	0		no
+043	bre-bracket-neg	tree	grep -rn "[^]a]" brackets.txt	0		no
+044	bre-bracket-open	tree	grep -rn "[[]" brackets.txt	0		yes
+045	bre-bracket-w	tree	grep -rn "[\w]" brackets.txt	0		yes
+046	bre-bracket-range	tree	grep -rn "[a-z]" brackets.txt	0		no
+047	bre-bracket-posix	tree	grep -rn "[[:alpha:]]" brackets.txt	0		no
+048	bre-backref	tree	grep -rn "\(ab\)\1" backref.txt	0		yes
+049	bre-star-start	tree	grep -rn "*foo" star.txt	0		no
+050	bre-star-mid	tree	grep -rn "a*b" star.txt	0		no
+051	bre-d-class	tree	grep -rn "\d" digits.txt	0		yes
+052	bre-wordbound	tree	grep -rn "\<foo" words.txt	0		yes
+053	lit-plus	tree	grep -rn "a+b" plus.txt	0		no
+054	lit-pipe	tree	grep -rn "a|b" brackets.txt	0		no
+055	lit-paren	tree	grep -rn "foo(" groups.txt	0		no
+056	lit-brace	tree	grep -rn "a{2}" interval.txt	0		no
+057	noninterval	tree	grep -rn "a\{b\}" interval.txt	0		yes
+058	e-detached	tree	grep -rn -e "hello" hello.txt	0		yes
+059	e-attached	tree	grep -rn -ehello hello.txt	0		yes
+060	include	tree	grep -rn --include=*.txt "hello" .	0		yes
+061	exclude	tree	grep -rn --exclude=words.txt "foo" .	0		yes
+062	L-flag	tree	grep -rnL "hello" .	0		yes
+063	s-flag	tree	grep -rns "hello" .	0		yes
+064	a-flag	tree	grep -rna "hello" bin.dat	0		yes
+065	m-flag	tree	grep -rnm1 "hello" .	0		yes
+066	stdin-pipe	tree	cat hello.txt | grep "hello"	0		yes
+067	stdin-echo	tree	echo "hello world" | grep -c "hello"	0		yes
+068	missing	tree	grep -rn "hello" nosuchfile.txt	0		no
+069	nomatch	tree	grep -rn "zzz_no_match_xyz" .	0		no
+070	binary	tree	grep -rn "hello" bin.dat	0		no
+071	symlink	tree	grep -rn "hello" hello-link.txt	0		no
+072	spaces-t	tree	grep -rn "spaced" "sp ace.txt"	0		no
+073	spaces-r	tree	grep -rn "spaced" .	0		no
+074	crlf-t	tree	grep -rn "crlf" crlf.txt	0		no
+075	crlf-r	tree	grep -rn "crlf" .	0		no
+076	long-t	tree	grep -rn "needle" long.txt	0		no
+077	long-r	tree	grep -rn "needle" .	0		no
+078	scope-ignore	tree	grep -rn "ignoreme" .	0	scope	no
+079	scope-hidden	tree	grep -rn "hiddenmark" .	0	scope	no
+080	scope-dotgit	tree	grep -rn "gitmark" .	0	scope	no
+081	fmt-l	tree	grep -rln "foo" .	0	format	no
+082	fmt-plain	tree	grep -rn "foo" .	0	format	no
+083	fmt-word	tree	grep -rnw "hello" .	0	format	no
+084	trans-A	tree	grep -rn -A 1 "a\+b" .	0		no
+085	trans-BC	tree	grep -rn -B2 -A6 "\(bar\)" groups.txt	0		no
+alt-01	bre-alt	tree	grep -rn "foo\|w01" .	1		no
+alt-02	bre-alt	tree	grep -rn "foo\|w02" .	1		no
+alt-03	bre-alt	tree	grep -rn "foo\|w03" .	1		no
+alt-04	bre-alt	tree	grep -rn "foo\|w04" .	1		no
+alt-05	bre-alt	tree	grep -rn "foo\|w05" .	1		no
+alt-06	bre-alt	tree	grep -rn "foo\|w06" .	1		no
+alt-07	bre-alt	tree	grep -rn "foo\|w07" .	1		no
+alt-08	bre-alt	tree	grep -rn "foo\|w08" .	1		no
+alt-09	bre-alt	tree	grep -rn "foo\|w09" .	1		no
+alt-10	bre-alt	tree	grep -rn "foo\|w10" .	1		no
+alt-11	bre-alt	tree	grep -rn "foo\|w11" .	1		no
+alt-12	bre-alt	tree	grep -rn "foo\|w12" .	1		no
+alt-13	bre-alt	tree	grep -rn "foo\|w13" .	1		no
+alt-14	bre-alt	tree	grep -rn "foo\|w14" .	1		no
+alt-15	bre-alt	tree	grep -rn "foo\|w15" .	1		no
+alt-16	bre-alt	tree	grep -rn "foo\|w16" .	1		no
+alt-17	bre-alt	tree	grep -rn "foo\|w17" .	1		no
+alt-18	bre-alt	tree	grep -rn "foo\|w18" .	1		no
+alt-19	bre-alt	tree	grep -rn "foo\|w19" .	1		no
+alt-20	bre-alt	tree	grep -rni "FOO\|W20" .	1		no
+alt-21	bre-alt	tree	grep -rn -- "foo\|w21" .	1		no
+alt-22	bre-alt	tree	grep -rn "foo\|w22" altpairs.txt	1		no
+alt-23	bre-alt	tree	grep -rln "foo\|w23" .	1		no

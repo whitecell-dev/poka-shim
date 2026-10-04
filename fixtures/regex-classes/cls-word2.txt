@@ -1,0 +1,4 @@
+foo
+foobar
+foo bar
+foo|bar

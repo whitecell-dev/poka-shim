@@ -1,0 +1,4 @@
+Case Sensitive Line
+CASE SENSITIVE LINE
+case sensitive line
+unrelated

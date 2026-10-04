@@ -1,0 +1,263 @@
+#!/usr/bin/env bash
+# v1 shim: same flag handling as v0, plus BRE->Rust translation.
+# - BRE (default) patterns are translated with grep-bre.awk; if every
+#   pattern translates the call is substituted, otherwise native grep runs.
+# - -F: forwarded, pattern literal (no translation).
+# - -P: NEVER translated; forwarded to rg -P untouched. Without -P, --pcre2
+#   / --auto-hybrid-regex are never added.
+# - -E: validated as its own class (ERE!=Rust); pass through or reject.
+# - -e/-f/--regexp (attached or detached) always fall back.
+# - SHIM_GREP_VERIFY=1: also run native; on stdout/exit divergence return
+#   NATIVE output+exit and record verify_divergence in the trace. Default off.
+# - Trace: 5 TSV columns (epoch_ms, decision, cwd, argv, reason).
+# Self-contained (trace helpers inlined; _shimlib.sh is the audited copy).
+set -u
+
+NATIVE="${SHIM_NATIVE_GREP:-/usr/bin/grep}"
+TRACE="${SHIM_TRACE:-/var/log/agent/shim-trace.tsv}"
+RG_BIN="${SHIM_RG_BIN:-$(command -v rg 2>/dev/null)}"
+AWK_BIN="${SHIM_AWK_BIN:-$(command -v awk 2>/dev/null)}"
+
+_shim_quote_argv() {
+  local s="" a q
+  for a in "$@"; do
+    printf -v q '%q' "$a"
+    q="${q//$'\t'/\\t}"
+    q="${q//$'\n'/\\n}"
+    q="${q//$'\r'/\\r}"
+    s+="${q} "
+  done
+  printf '%s' "${s% }"
+}
+_shim_trace() {
+  # $1 = decision, $2 = reason (may be empty), rest = argv
+  local decision="$1" reason="$2"; shift 2
+  local tdir cwd q
+  reason="${reason//$'\t'/ }"
+  reason="${reason//$'\n'/ }"
+  reason="${reason//$'\r'/ }"
+  tdir="$(dirname "$TRACE" 2>/dev/null)" || return 0
+  [[ -d "$tdir" && -w "$tdir" ]] || return 0
+  cwd="$PWD"
+  cwd="${cwd//$'\t'/\\t}"; cwd="${cwd//$'\n'/\\n}"
+  q="$(_shim_quote_argv "$@")"
+  printf '%s\t%s\t%s\t%s\t%s\n' "$(date +%s%3N)" "$decision" "$cwd" "$q" "$reason" >>"$TRACE" 2>/dev/null || true
+}
+
+_shim_awk_file() {
+  local d
+  d="$(dirname "$0" 2>/dev/null)"
+  if [[ -n "${SHIM_BRE_AWK:-}" && -f "${SHIM_BRE_AWK:-}" ]]; then printf '%s' "${SHIM_BRE_AWK:-}"; return 0; fi
+  if [[ -n "$d" && -f "$d/grep-bre.awk" ]]; then printf '%s' "$d/grep-bre.awk"; return 0; fi
+  if [[ -f "/usr/local/bin/grep-bre.awk" ]]; then printf '%s' "/usr/local/bin/grep-bre.awk"; return 0; fi
+  if [[ -f "/opt/shim/v1/grep-bre.awk" ]]; then printf '%s' "/opt/shim/v1/grep-bre.awk"; return 0; fi
+  return 1
+}
+
+if [[ "${AGENT_TOOLING_SHIM:-1}" == "0" ]]; then
+  _shim_trace "passthrough" "" "$@"
+  exec "$NATIVE" "$@"
+fi
+
+if [[ -z "$RG_BIN" ]]; then
+  _shim_trace "fallback" "no-rg" "$@"
+  exec "$NATIVE" "$@"
+fi
+
+has_r=0 has_E=0 has_F=0 has_P=0
+unsupported=""
+declare -a rgargs=()
+declare -a orig_positionals=()
+rgpat_idx=-1
+endopts=0
+i=0
+nargs=$#
+args=("$@")
+while (( i < nargs )); do
+  a="${args[$i]}"
+  if (( endopts )); then
+    if (( ${#orig_positionals[@]} == 0 )); then rgpat_idx=${#rgargs[@]}; fi
+    orig_positionals+=("$a"); rgargs+=("$a"); (( i++ )); continue
+  fi
+  case "$a" in
+    --)
+      endopts=1; rgargs+=("--"); (( i++ )); continue
+      ;;
+    --recursive)
+      has_r=1; (( i++ )); continue
+      ;;
+    --regexp|--include|--exclude|--exclude-dir)
+      unsupported="long:$a"; (( i++ ))
+      if (( i < nargs )); then (( i++ )); fi
+      continue
+      ;;
+    --regexp=*|--include=*|--exclude=*|--exclude-dir=*)
+      unsupported="long:$a"; (( i++ )); continue
+      ;;
+    --*)
+      unsupported="long:$a"; (( i++ )); continue
+      ;;
+    -r|-R)
+      has_r=1; (( i++ )); continue
+      ;;
+    -E)
+      has_E=1; (( i++ )); continue
+      ;;
+    -F)
+      has_F=1; rgargs+=("-F"); (( i++ )); continue
+      ;;
+    -P)
+      has_P=1; rgargs+=("-P"); (( i++ )); continue
+      ;;
+    -A|-B|-C)
+      opt="${a#-}"
+      if (( i + 1 < nargs )); then rgargs+=("-$opt" "${args[$((i+1))]}"); (( i += 2 )); else rgargs+=("-$opt"); (( i++ )); fi
+      continue
+      ;;
+    -e|-f)
+      unsupported="short:$a"; (( i++ ))
+      if (( i < nargs )); then (( i++ )); fi
+      continue
+      ;;
+    -m|-d|-D)
+      unsupported="short:$a"; (( i++ ))
+      if (( i < nargs )); then (( i++ )); fi
+      continue
+      ;;
+    -*)
+      if [[ "$a" == "-" ]]; then
+        if (( ${#orig_positionals[@]} == 0 )); then rgpat_idx=${#rgargs[@]}; fi
+        orig_positionals+=("$a"); rgargs+=("$a"); (( i++ )); continue
+      fi
+      cluster="${a#-}"
+      cur=""
+      consumed_next=0
+      j=0
+      while (( j < ${#cluster} )); do
+        c="${cluster:$j:1}"
+        case "$c" in
+          r|R) has_r=1 ;;
+          E) has_E=1 ;;
+          F) has_F=1; cur+="F" ;;
+          P) has_P=1; cur+="P" ;;
+          h) cur+="I" ;;
+          n|i|w|l|c|v|H|o|q|x) cur+="$c" ;;
+          A|B|C)
+            rest="${cluster:$((j+1))}"
+            if [[ -n "$cur" ]]; then rgargs+=("-$cur"); cur=""; fi
+            if [[ -n "$rest" ]]; then rgargs+=("-$c$rest"); else
+              if (( i + 1 < nargs )); then rgargs+=("-$c" "${args[$((i+1))]}"); consumed_next=1; else rgargs+=("-$c"); fi
+            fi
+            j=${#cluster}
+            ;;
+          e|f|m|d|D)
+            unsupported="cluster:$a"
+            rest="${cluster:$((j+1))}"
+            if [[ -z "$rest" ]] && (( i + 1 < nargs )); then consumed_next=1; fi
+            j=${#cluster}
+            ;;
+          *) unsupported="cluster:$a"; j=${#cluster} ;;
+        esac
+        (( j++ ))
+      done
+      if [[ -n "$cur" ]]; then rgargs+=("-$cur"); fi
+      (( i++ ))
+      if (( consumed_next )); then (( i++ )); fi
+      continue
+      ;;
+    *)
+      if (( ${#orig_positionals[@]} == 0 )); then rgpat_idx=${#rgargs[@]}; fi
+      orig_positionals+=("$a"); rgargs+=("$a"); (( i++ )); continue
+      ;;
+  esac
+done
+
+if (( ! has_r )) && [[ -z "$unsupported" ]]; then
+  unsupported="no-recursive"
+fi
+if [[ -n "$unsupported" ]]; then
+  _shim_trace "fallback" "$unsupported" "$@"
+  exec "$NATIVE" "$@"
+fi
+if (( ${#orig_positionals[@]} == 0 )); then
+  _shim_trace "fallback" "no-pattern" "$@"
+  exec "$NATIVE" "$@"
+fi
+modecount=$(( has_E + has_F + has_P ))
+if (( modecount > 1 )); then
+  _shim_trace "fallback" "multi-mode" "$@"
+  exec "$NATIVE" "$@"
+fi
+
+pattern="${orig_positionals[0]}"
+translated="$pattern"
+if (( has_F )); then
+  : # -F: pattern is literal, no translation
+elif (( has_P )); then
+  : # -P: never translate; rg -P gets the pattern untouched
+elif (( has_E )); then
+  awkfile="$(_shim_awk_file)" || { _shim_trace "fallback" "no-translator" "$@"; exec "$NATIVE" "$@"; }
+  if [[ -z "$AWK_BIN" ]]; then
+    _shim_trace "fallback" "no-awk" "$@"
+    exec "$NATIVE" "$@"
+  fi
+  ere_err="$(SHIM_BRE_PATTERN="$pattern" SHIM_ERE_MODE=1 "$AWK_BIN" -f "$awkfile" </dev/null 2>&1 >/dev/null)"
+  if (( $? != 0 )); then
+    _shim_trace "fallback" "ere-reject: $ere_err" "$@"
+    exec "$NATIVE" "$@"
+  fi
+else
+  awkfile="$(_shim_awk_file)" || { _shim_trace "fallback" "no-translator" "$@"; exec "$NATIVE" "$@"; }
+  if [[ -z "$AWK_BIN" ]]; then
+    _shim_trace "fallback" "no-awk" "$@"
+    exec "$NATIVE" "$@"
+  fi
+  bre_err_file="$(mktemp /tmp/shimbre.XXXXXX 2>/dev/null)" || bre_err_file=""
+  if [[ -n "$bre_err_file" ]]; then
+    translated="$(SHIM_BRE_PATTERN="$pattern" "$AWK_BIN" -f "$awkfile" </dev/null 2>"$bre_err_file")"
+    rc=$?
+    bre_err="$(cat "$bre_err_file" 2>/dev/null)"; rm -f "$bre_err_file"
+  else
+    translated="$(SHIM_BRE_PATTERN="$pattern" "$AWK_BIN" -f "$awkfile" </dev/null 2>/dev/null)"
+    rc=$?
+    bre_err="translate-failed"
+  fi
+  if (( rc != 0 )); then
+    _shim_trace "fallback" "bre-reject: $bre_err" "$@"
+    exec "$NATIVE" "$@"
+  fi
+  rgargs[$rgpat_idx]="$translated"
+fi
+
+rgcmd=("$RG_BIN")
+if [[ "${SHIM_RG_SEMANTICS:-}" == "grep" ]]; then
+  rgcmd+=(--no-ignore --hidden)
+fi
+rgcmd+=("${rgargs[@]}")
+
+if [[ "${SHIM_GREP_VERIFY:-0}" == "1" ]]; then
+  nout="$(mktemp /tmp/shimv-n.XXXXXX 2>/dev/null)"
+  nerr="$(mktemp /tmp/shimv-ne.XXXXXX 2>/dev/null)"
+  rout="$(mktemp /tmp/shimv-r.XXXXXX 2>/dev/null)"
+  rerr="$(mktemp /tmp/shimv-re.XXXXXX 2>/dev/null)"
+  if [[ -z "$nout" || -z "$nerr" || -z "$rout" || -z "$rerr" ]]; then
+    rm -f "$nout" "$nerr" "$rout" "$rerr"
+    _shim_trace "substituted" "" "$@"
+    exec "${rgcmd[@]}"
+  fi
+  "$NATIVE" "$@" >"$nout" 2>"$nerr"; ncode=$?
+  "${rgcmd[@]}" >"$rout" 2>"$rerr"; rcode=$?
+  if ! cmp -s "$nout" "$rout" || (( ncode != rcode )); then
+    cat "$nout"; cat "$nerr" >&2
+    _shim_trace "fallback" "verify_divergence native=$ncode rg=$rcode" "$@"
+    rm -f "$nout" "$nerr" "$rout" "$rerr"
+    exit "$ncode"
+  fi
+  cat "$rout"; cat "$rerr" >&2
+  rm -f "$nout" "$nerr" "$rout" "$rerr"
+  _shim_trace "substituted" "" "$@"
+  exit "$rcode"
+fi
+
+_shim_trace "substituted" "" "$@"
+exec "${rgcmd[@]}"

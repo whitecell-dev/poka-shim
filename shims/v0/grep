@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# v0 naive shim: translates NOTHING (BRE bug on purpose), maps recursive
+# grep invocations to rg, falls back to real grep otherwise.
+# Self-contained (does not source _shimlib.sh at runtime; that file is the
+# canonical copy of the trace helper for audit).
+set -u
+
+NATIVE="${SHIM_NATIVE_GREP:-/usr/bin/grep}"
+TRACE="${SHIM_TRACE:-/var/log/agent/shim-trace.tsv}"
+RG_BIN="${SHIM_RG_BIN:-$(command -v rg 2>/dev/null)}"
+
+# ---- trace helpers (canonical copy lives in _shimlib.sh) ----
+_shim_quote_argv() {
+  local s="" a q
+  for a in "$@"; do
+    printf -v q '%q' "$a"
+    q="${q//$'\t'/\\t}"
+    q="${q//$'\n'/\\n}"
+    q="${q//$'\r'/\\r}"
+    s+="${q} "
+  done
+  printf '%s' "${s% }"
+}
+_shim_trace() {
+  # $1 = decision; rest = argv
+  local decision="$1"; shift
+  local tdir cwd q
+  tdir="$(dirname "$TRACE" 2>/dev/null)" || return 0
+  [[ -d "$tdir" && -w "$tdir" ]] || return 0
+  cwd="$PWD"
+  cwd="${cwd//$'\t'/\\t}"; cwd="${cwd//$'\n'/\\n}"
+  q="$(_shim_quote_argv "$@")"
+  printf '%s\t%s\t%s\t%s\n' "$(date +%s%3N)" "$decision" "$cwd" "$q" >>"$TRACE" 2>/dev/null || true
+}
+# ---- end trace helpers ----
+
+# Kill switch: resolve to real grep immediately.
+if [[ "${AGENT_TOOLING_SHIM:-1}" == "0" ]]; then
+  _shim_trace "passthrough" "$@"
+  exec "$NATIVE" "$@"
+fi
+
+if [[ -z "$RG_BIN" ]]; then
+  _shim_trace "fallback" "$@"
+  exec "$NATIVE" "$@"
+fi
+
+has_r=0
+unsupported=""
+declare -a rgargs=()
+endopts=0
+i=0
+nargs=$#
+# Manual argv walk (supports detached values and clusters).
+args=("$@")
+while (( i < nargs )); do
+  a="${args[$i]}"
+  if (( endopts )); then
+    rgargs+=("$a"); (( i++ )); continue
+  fi
+  case "$a" in
+    --)
+      endopts=1; rgargs+=("--"); (( i++ )); continue
+      ;;
+    --recursive)
+      has_r=1; (( i++ )); continue
+      ;;
+    --regexp|--include|--exclude|--exclude-dir)
+      unsupported="long:$a"; (( i++ ))
+      # detached value form consumes next arg
+      if (( i < nargs )); then (( i++ )); fi
+      continue
+      ;;
+    --regexp=*|--include=*|--exclude=*|--exclude-dir=*)
+      unsupported="long:$a"; (( i++ )); continue
+      ;;
+    --*)
+      unsupported="long:$a"; (( i++ )); continue
+      ;;
+    -r|-R)
+      has_r=1; (( i++ )); continue
+      ;;
+    -E)
+      (( i++ )); continue  # dropped: rg default is ERE-like
+      ;;
+    -h)
+      rgargs+=("-I"); (( i++ )); continue
+      ;;
+    -P)
+      rgargs+=("-P"); (( i++ )); continue
+      ;;
+    -A|-B|-C)
+      opt="${a#-}"
+      if (( i + 1 < nargs )); then rgargs+=("-$opt" "${args[$((i+1))]}"); (( i += 2 )); else rgargs+=("-$opt"); (( i++ )); fi
+      continue
+      ;;
+    -e|-f)
+      unsupported="short:$a"; (( i++ ))
+      if (( i < nargs )); then (( i++ )); fi
+      continue
+      ;;
+    -m|-d|-D)
+      unsupported="short:$a"; (( i++ ))
+      if (( i < nargs )); then (( i++ )); fi
+      continue
+      ;;
+    -*)
+      # short cluster (single dash, len>1), '-' alone falls to positional
+      if [[ "$a" == "-" ]]; then rgargs+=("$a"); (( i++ )); continue; fi
+      cluster="${a#-}"
+      cur=""
+      consumed_next=0
+      j=0
+      while (( j < ${#cluster} )); do
+        c="${cluster:$j:1}"
+        case "$c" in
+          r|R) has_r=1 ;;
+          E) ;;
+          h) cur+="I" ;;
+          n|i|w|l|c|v|F|H|o|q|x|P) cur+="$c" ;;
+          A|B|C)
+            # value: rest of cluster if attached, else next argv
+            rest="${cluster:$((j+1))}"
+            if [[ -n "$cur" ]]; then rgargs+=("-$cur"); cur=""; fi
+            if [[ -n "$rest" ]]; then rgargs+=("-$c$rest"); else
+              if (( i + 1 < nargs )); then rgargs+=("-$c" "${args[$((i+1))]}"); consumed_next=1; else rgargs+=("-$c"); fi
+            fi
+            j=${#cluster}
+            ;;
+          e|f|m|d|D)
+            unsupported="cluster:$a"
+            rest="${cluster:$((j+1))}"
+            if [[ -z "$rest" ]] && (( i + 1 < nargs )); then consumed_next=1; fi
+            j=${#cluster}
+            ;;
+          *) unsupported="cluster:$a"; j=${#cluster} ;;
+        esac
+        (( j++ ))
+      done
+      if [[ -n "$cur" ]]; then rgargs+=("-$cur"); fi
+      (( i++ ))
+      if (( consumed_next )); then (( i++ )); fi
+      continue
+      ;;
+    *)
+      rgargs+=("$a"); (( i++ )); continue
+      ;;
+  esac
+done
+
+if (( ! has_r )) && [[ -z "$unsupported" ]]; then
+  unsupported="no-recursive"
+fi
+
+if [[ -n "$unsupported" ]]; then
+  _shim_trace "fallback" "$@"
+  exec "$NATIVE" "$@"
+fi
+
+_shim_trace "substituted" "$@"
+if [[ "${SHIM_RG_SEMANTICS:-}" == "grep" ]]; then
+  exec "$RG_BIN" --no-ignore --hidden "${rgargs[@]}"
+else
+  exec "$RG_BIN" "${rgargs[@]}"
+fi

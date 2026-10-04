@@ -1,0 +1,5 @@
+a+b
+aab
+aaab
+ab
+b
